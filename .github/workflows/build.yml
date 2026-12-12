@@ -1,134 +1,95 @@
-name: Build APK
-
+name: Build APK (Flutter / Gradle / Web2APK Auto)
 on:
   workflow_dispatch:
     inputs:
-      zip_url:
-        description: "URL download zip project Flutter"
-        required: true
-        type: string
-      tag:
-        description: "Tag build"
-        required: true
-        type: string
-      build_type:
-        description: "release / debug"
-        required: false
-        default: "release"
-        type: choice
-        options:
-          - release
-          - debug
-
-permissions:
-  contents: read
-  actions: read
-
+      jobId: {description: 'Job ID from bot', required: true, type: string}
+      userId: {description: 'User ID', required: true, type: string}
+      payload: {description: 'Build payload JSON', required: true, type: string}
+      build_type: {description: 'release / debug', required: false, default: 'release', type: choice, options: [release, debug]}
+concurrency:
+  group: build-${{ inputs.jobId }}
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-
-      - name: Download and extract project
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: subosito/flutter-action@v2
+        with: {flutter-version: '3.38.0', channel: stable, cache: true}
+      - name: Parse payload
+        id: p
         env:
-          ZIP_URL: ${{ inputs.zip_url }}
-        shell: bash
+          PAYLOAD: ${{ inputs.payload }}
+        run: |
+          python3 - <<'PY'
+          import json,os
+          d=json.loads(os.environ['PAYLOAD'])
+          mode=d.get('mode') or ('url' if d.get('appName') else 'zip')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+            f.write('mode='+mode+'\n')
+            for k,v in [('url',d.get('url','')),('app',d.get('appName','WebApp')),('icon',d.get('iconUrl','')),('zip',d.get('zipAssetUrl') or d.get('url',''))]: f.write(k+'='+str(v)+'\n')
+          PY
+      - name: Download ZIP project
+        if: steps.p.outputs.mode == 'zip'
+        env: {ZIP_URL: '${{ steps.p.outputs.zip }}', GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}'}
         run: |
           set -euo pipefail
-          curl -fL --retry 3 --retry-delay 2 -o project.zip "$ZIP_URL"
-          mkdir -p src
-          unzip -q project.zip -d src
-          PUBSPEC="$(find src -type f -name pubspec.yaml -print -quit)"
-          if [ -z "$PUBSPEC" ]; then
-            echo "::error::pubspec.yaml tidak ditemukan. ZIP harus berisi project Flutter lengkap (pubspec.yaml). Periksa apakah yang dikirim benar-benar ZIP project, bukan ZIP source bot atau folder hasil build."
-            echo "Isi ZIP (maksimal 80 file pertama):"
-            find src -maxdepth 5 -type f | head -80
-            exit 1
-          fi
-          PROJECT_DIR="$(dirname "$PUBSPEC")"
-          if [ ! -d "$PROJECT_DIR/android" ]; then
-            echo "::error::Folder android/ tidak ditemukan di project Flutter. Jalankan flutter create . pada project lalu ZIP ulang."
-            exit 1
-          fi
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-      - name: Upgrade Android Gradle Plugin and Gradle wrapper
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - "$PROJECT_DIR/android" <<'PYFIX'
-          import pathlib, re, sys
-          root = pathlib.Path(sys.argv[1])
-          target_agp = "9.1.1"
-          changed = []
-          # Plugin DSL: settings.gradle(.kts), build.gradle(.kts)
-          for p in list(root.glob("*.gradle")) + list(root.glob("*.gradle.kts")):
-              s = p.read_text(errors="replace")
-              ns, n = re.subn(
-                  r'(id\s*\(?\s*["\']com\.android\.(?:application|library|test|dynamic-feature)["\']\s*\)?\s*version\s*["\'])[^"\']+(["\'])',
-                  lambda m: m.group(1) + target_agp + m.group(2), s)
-              if n:
-                  p.write_text(ns); changed.append(str(p))
-              # Legacy buildscript classpath
-              ns, n = re.subn(
-                  r'(com\.android\.tools\.build:gradle:)[0-9][^"\']*',
-                  lambda m: m.group(1) + target_agp, p.read_text(errors="replace"))
-              if n:
-                  p.write_text(ns); changed.append(str(p))
-          # Version catalog
-          for p in root.rglob("libs.versions.toml"):
-              s = p.read_text(errors="replace")
-              ns, n = re.subn(r'(?m)^(\s*(?:agp|androidGradlePlugin)\s*=\s*["\'])[^"\']+(["\'])',
-                              lambda m: m.group(1) + target_agp + m.group(2), s)
-              if n:
-                  p.write_text(ns); changed.append(str(p))
-          if not changed:
-              raise SystemExit("::error::Versi Android Gradle Plugin tidak ditemukan di android/*.gradle(.kts) atau libs.versions.toml. Periksa konfigurasi plugin project.")
-          print("AGP diperbarui ke", target_agp, "pada:", *sorted(set(changed)), sep="\n")
-          wrapper = root / "gradle/wrapper/gradle-wrapper.properties"
-          if not wrapper.is_file():
-              raise SystemExit(f"::error::gradle-wrapper.properties tidak ditemukan: {wrapper}. ZIP project Flutter tidak lengkap.")
-          s = wrapper.read_text(errors="replace")
-          gradle_url = "https\://services.gradle.org/distributions/gradle-9.3.1-bin.zip"
-          if re.search(r"(?m)^distributionUrl=.*$", s):
-              s = re.sub(r"(?m)^distributionUrl=.*$", "distributionUrl=" + gradle_url, s)
-          else:
-              s += "\ndistributionUrl=" + gradle_url + "\n"
-          wrapper.write_text(s)
-          props = root / "gradle.properties"
-          ps = props.read_text(errors="replace") if props.exists() else ""
-          if re.search(r"(?m)^org\.gradle\.vfs\.watch=", ps):
-              ps = re.sub(r"(?m)^org\.gradle\.vfs\.watch=.*$", "org.gradle.vfs.watch=false", ps)
-          else:
-              ps += "\norg.gradle.vfs.watch=false\n"
-          props.write_text(ps)
-          PYFIX
-
-      - name: Build APK
+          test -n "$ZIP_URL"
+          mkdir project
+          if [[ "$ZIP_URL" == *api.github.com* ]]; then curl -fL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' "$ZIP_URL" -o project.zip; else curl -fL --retry 3 "$ZIP_URL" -o project.zip; fi
+          unzip -q project.zip -d project
+      - name: Generate Web2APK
+        if: steps.p.outputs.mode == 'url'
         env:
-          BUILD_TYPE: ${{ inputs.build_type }}
-        shell: bash
+          WEB_URL: ${{ steps.p.outputs.url }}
+          APP_NAME: ${{ steps.p.outputs.app }}
+          ICON_URL: ${{ steps.p.outputs.icon }}
         run: |
           set -euo pipefail
-          cd "$PROJECT_DIR"
-          flutter pub get
-          flutter build apk --"${BUILD_TYPE:-release}"
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+          NAME=$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_]+/_/g')
+          [ -n "$NAME" ] || NAME=webapp
+          flutter create --org com.mekinjir --project-name "$NAME" --platforms android --no-pub "$NAME"
+          cd "$NAME"
+          flutter pub add webview_flutter
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+          void main()=>runApp(const MaterialApp(home:Home(),debugShowCheckedModeBanner:false));
+          class Home extends StatefulWidget{const Home({super.key});@override State<Home> createState()=>S();}
+          class S extends State<Home>{late final c=WebViewController()..setJavaScriptMode(JavaScriptMode.unrestricted)..loadRequest(Uri.parse('__WEB_URL__'));@override Widget build(BuildContext context)=>Scaffold(body:SafeArea(child:WebViewWidget(controller:c)));}
+          DART
+          WEB_URL="$WEB_URL" python3 -c "import os,pathlib; p=pathlib.Path('lib/main.dart'); p.write_text(p.read_text().replace('__WEB_URL__', os.environ['WEB_URL']))"
+          sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>
+    <application/' android/app/src/main/AndroidManifest.xml
+          echo "$GITHUB_WORKSPACE/$NAME" > "$GITHUB_WORKSPACE/web-dir.txt"
+      - name: Detect project
+        id: d
+        run: |
+          if [[ '${{ steps.p.outputs.mode }}' == url ]]; then D=$(cat web-dir.txt); else P=$(find project -name pubspec.yaml -not -path '*/build/*' | head -1); G=$(find project -name gradlew -not -path '*/build/*' | head -1); S=$(find project -name settings.gradle -o -name settings.gradle.kts | head -1); if [[ -n "$P" ]]; then D=$(dirname "$P"); elif [[ -n "$G" ]]; then D=$(dirname "$G"); elif [[ -n "$S" ]]; then D=$(dirname "$S"); else echo '::error::ZIP bukan project Flutter/Gradle yang lengkap'; find project -maxdepth 4 -print; exit 1; fi; fi
+          echo "dir=$D" >> "$GITHUB_OUTPUT"
+          if find "$D" -maxdepth 1 -name pubspec.yaml | grep -q .; then echo type=flutter >> "$GITHUB_OUTPUT"; else echo type=gradle >> "$GITHUB_OUTPUT"; fi
+      - name: Build Flutter APK
+        if: steps.d.outputs.type == 'flutter'
+        working-directory: ${{ steps.d.outputs.dir }}
+        run: flutter pub get && flutter build apk --${{ inputs.build_type }} --no-tree-shake-icons --no-shrink
+      - name: Build Gradle APK
+        if: steps.d.outputs.type == 'gradle'
+        working-directory: ${{ steps.d.outputs.dir }}
+        run: |
+          TASK=assembleRelease; [[ '${{ inputs.build_type }}' == debug ]] && TASK=assembleDebug
+          if [[ -f gradlew ]]; then chmod +x gradlew; ./gradlew "$TASK" --no-daemon; else gradle "$TASK" --no-daemon; fi
+      - name: Locate APK
+        id: apk
+        run: |
+          APK=$(find . -type f -name '*.apk' -not -path '*/.gradle/*' | head -1)
+          test -n "$APK" || { echo '::error::APK tidak ditemukan'; exit 1; }
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ inputs.tag }}
-          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/*.apk
-          if-no-files-found: error
+          name: apk-${{ inputs.jobId }}
+          path: ${{ steps.apk.outputs.path }}
+          compression-level: 0
+          retention-days: 1
