@@ -92,10 +92,39 @@ jobs:
           set -euo pipefail
           PROPS="app/android/gradle.properties"
           touch "$PROPS"
+          # AGP 9 defaults to the new Android DSL. Flutter's generated Kotlin
+          # Gradle script still uses the legacy android extension, so opt out.
+          if grep -q '^android.newDsl=' "$PROPS"; then
+            sed -i 's/^android.newDsl=.*/android.newDsl=false/' "$PROPS"
+          else
+            echo 'android.newDsl=false' >> "$PROPS"
+          fi
+          # Replace the deprecated Kotlin android.kotlinOptions DSL with the
+          # supported Kotlin compilerOptions DSL in the generated app module.
+          APP_GRADLE="app/android/app/build.gradle.kts"
+          if [ -f "$APP_GRADLE" ]; then
+            python3 - "$APP_GRADLE" <<'PYFIX'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          s2, n = re.subn(r'(?ms)^\s*kotlinOptions\s*\{.*?^\s*\}\s*\n?', '', s)
+          if n:
+              s2 += \"\n\nkotlin {\n    compilerOptions {\n        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)\n    }\n}\n\"
+              p.write_text(s2)
+              print('Migrated kotlinOptions to compilerOptions in', p)
+          else:
+              print('No kotlinOptions block found in', p, '- leaving file unchanged')
+          PYFIX
+          fi
           grep -q '^org.gradle.vfs.watch=' "$PROPS" \
             && sed -i 's/^org.gradle.vfs.watch=.*/org.gradle.vfs.watch=false/' "$PROPS" \
             || echo 'org.gradle.vfs.watch=false' >> "$PROPS"
-          cat > "$RUNNER_TEMP/skip-release-lint.init.gradle" <<'GRADLE'
+          # Gradle automatically loads scripts placed in its init.d directory.
+          # This avoids passing -I through Flutter, which Flutter may interpret
+          # as a Dart target ("Target file '-I' not found").
+          INIT_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          mkdir -p "$INIT_DIR"
+          cat > "$INIT_DIR/skip-release-lint.gradle" <<'GRADLE'
           allprojects {
             tasks.configureEach { task ->
               if (task.name.toLowerCase().startsWith("lintvital")) {
@@ -104,8 +133,7 @@ jobs:
             }
           }
           GRADLE
-          # GRADLE_OPTS is read by the Java launcher, so it must contain JVM
-          # options only. Passing Gradle's -I option here causes the JVM to fail.
+          # JVM options only; do not put Gradle command-line flags here.
           echo "GRADLE_OPTS=-Dorg.gradle.vfs.watch=false" >> "$GITHUB_ENV"
 
       - name: Build APK
@@ -113,7 +141,7 @@ jobs:
         run: |
           set -euo pipefail
           cd app
-          flutter build apk --release -- -I "$RUNNER_TEMP/skip-release-lint.init.gradle" --no-daemon
+          flutter build apk --release --no-pub
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
