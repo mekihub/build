@@ -104,14 +104,16 @@ jobs:
             }
           }
           GRADLE
-          echo "GRADLE_OPTS=-I $RUNNER_TEMP/skip-release-lint.init.gradle -Dorg.gradle.vfs.watch=false" >> "$GITHUB_ENV"
+          # GRADLE_OPTS is read by the Java launcher, so it must contain JVM
+          # options only. Passing Gradle's -I option here causes the JVM to fail.
+          echo "GRADLE_OPTS=-Dorg.gradle.vfs.watch=false" >> "$GITHUB_ENV"
 
       - name: Build APK
         shell: bash
         run: |
           set -euo pipefail
           cd app
-          flutter build apk --release
+          flutter build apk --release -- -I "$RUNNER_TEMP/skip-release-lint.init.gradle" --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
