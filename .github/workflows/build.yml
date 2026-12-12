@@ -6,49 +6,96 @@ on:
       zip_url:
         description: "URL download zip project Flutter"
         required: true
+        type: string
       tag:
         description: "Tag build"
         required: true
+        type: string
       build_type:
         description: "release / debug"
         required: false
         default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: subosito/flutter-action@v2
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      - name: Download & extract project
+      - name: Download and extract project
         env:
           ZIP_URL: ${{ inputs.zip_url }}
+        shell: bash
         run: |
-          curl -fL -o project.zip "$ZIP_URL"
-          mkdir src
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 2 -o project.zip "$ZIP_URL"
+          mkdir -p src
           unzip -q project.zip -d src
-          PUBSPEC=$(find src -maxdepth 3 -name pubspec.yaml | head -n1)
-          if [ -z "$PUBSPEC" ]; then echo "pubspec.yaml tidak ditemukan di zip"; exit 1; fi
-          echo "PROJECT_DIR=$(dirname "$PUBSPEC")" >> $GITHUB_ENV
+          PUBSPEC="$(find src -maxdepth 4 -name pubspec.yaml -print -quit)"
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml tidak ditemukan di ZIP project."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$PUBSPEC")" >> "$GITHUB_ENV"
+
+      - name: Upgrade Gradle wrapper for current Flutter
+        shell: bash
+        run: |
+          set -euo pipefail
+          WRAPPER="$PROJECT_DIR/android/gradle/wrapper/gradle-wrapper.properties"
+          if [ ! -f "$WRAPPER" ]; then
+            echo "::error::gradle-wrapper.properties tidak ditemukan: $WRAPPER"
+            exit 1
+          fi
+          python3 - "$WRAPPER" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          url = "https\\://services.gradle.org/distributions/gradle-9.3.1-bin.zip"
+          if re.search(r"^distributionUrl=.*$", s, flags=re.M):
+              s = re.sub(r"^distributionUrl=.*$", "distributionUrl=" + url, s, flags=re.M)
+          else:
+              s += "\\ndistributionUrl=" + url + "\\n"
+          p.write_text(s)
+          PY
+          PROPS="$PROJECT_DIR/android/gradle.properties"
+          touch "$PROPS"
+          grep -q '^org.gradle.vfs.watch=' "$PROPS" \
+            && sed -i 's/^org.gradle.vfs.watch=.*/org.gradle.vfs.watch=false/' "$PROPS" \
+            || echo 'org.gradle.vfs.watch=false' >> "$PROPS"
 
       - name: Build APK
         env:
           BUILD_TYPE: ${{ inputs.build_type }}
+        shell: bash
         run: |
+          set -euo pipefail
           cd "$PROJECT_DIR"
           flutter pub get
-          flutter build apk --${BUILD_TYPE:-release}
+          flutter build apk --"${BUILD_TYPE:-release}"
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.tag }}
           path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
