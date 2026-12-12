@@ -1,0 +1,90 @@
+name: Web to APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      web_url:
+        description: "URL website"
+        required: true
+      app_name:
+        description: "Nama aplikasi"
+        required: true
+      icon_url:
+        description: "URL icon png"
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate project WebView
+        env:
+          WEB_URL: ${{ inputs.web_url }}
+          APP_NAME: ${{ inputs.app_name }}
+          ICON_URL: ${{ inputs.icon_url }}
+        run: |
+          flutter create --org com.webapk --project-name webapp app
+          cd app
+          flutter pub add webview_flutter
+          flutter pub add --dev flutter_launcher_icons
+          curl -fL -o icon.png "$ICON_URL"
+          printf 'flutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "icon.png"\n' > flutter_launcher_icons.yaml
+          python3 - <<'PY'
+          import os, re, json
+          url = json.dumps(os.environ["WEB_URL"]).replace("$", "\\$")
+          main = """import 'package:flutter/material.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          void main() => runApp(const MaterialApp(debugShowCheckedModeBanner: false, home: Web()));
+
+          class Web extends StatefulWidget {
+            const Web({super.key});
+            @override
+            State<Web> createState() => _WebState();
+          }
+
+          class _WebState extends State<Web> {
+            late final WebViewController c;
+            @override
+            void initState() {
+              super.initState();
+              c = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..loadRequest(Uri.parse(%s));
+            }
+            @override
+            Widget build(BuildContext context) =>
+                Scaffold(body: SafeArea(child: WebViewWidget(controller: c)));
+          }
+          """ % url
+          main = "\n".join(l[10:] if l.startswith(" " * 10) else l for l in main.split("\n"))
+          open("lib/main.dart", "w").write(main)
+          p = "android/app/src/main/AndroidManifest.xml"
+          m = open(p).read()
+          name = os.environ["APP_NAME"].replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+          m = re.sub(r'android:label="[^"]*"', 'android:label="%s"' % name.replace("\\", "\\\\"), m, count=1)
+          m = m.replace("<application", '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+          open(p, "w").write(m)
+          PY
+          dart run flutter_launcher_icons
+
+      - name: Build APK
+        run: |
+          cd app
+          flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-web2apk
+          path: app/build/app/outputs/flutter-apk/*.apk
